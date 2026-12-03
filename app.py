@@ -204,8 +204,9 @@ def detect_invoice_numbers(text):
         # Format utama invoice
         r"\bSI\.\d{4}\.\d{2}\.\d+\b",
 
-        # Format INV
-        r"\bINV[./-]?[A-Z0-9./-]+\b",
+        # Format INV (wajib mengandung angka, agar kata
+        # "INVOICE" pada judul tidak ikut terbaca)
+        r"\bINV[./-]?(?=[A-Z0-9./-]*\d)[A-Z0-9./-]+\b",
 
         # Invoice dengan label
         r"(?:invoice\s*(?:no|number|#)|"
@@ -234,6 +235,11 @@ def detect_invoice_numbers(text):
 
                 value = match.group(0).strip()
 
+            # Abaikan kata judul seperti "INVOICE"
+            if not re.search(r"\d", value):
+
+                continue
+
             if value and value not in found:
 
                 found.append(value)
@@ -260,47 +266,70 @@ def detect_invoice_number(text):
 # DETECT DATE
 # ============================================================
 
+MONTHS = {
+    # Indonesia
+    "januari": 1, "februari": 2, "maret": 3, "april": 4,
+    "mei": 5, "juni": 6, "juli": 7, "agustus": 8,
+    "september": 9, "oktober": 10, "november": 11, "desember": 12,
+    "jan": 1, "feb": 2, "mar": 3, "apr": 4, "jun": 6, "jul": 7,
+    "agu": 8, "agt": 8, "agus": 8, "sep": 9, "sept": 9,
+    "okt": 10, "nov": 11, "des": 12,
+    # Inggris
+    "january": 1, "february": 2, "march": 3, "may": 5,
+    "june": 6, "july": 7, "august": 8, "october": 10,
+    "december": 12, "aug": 8, "oct": 10, "dec": 12,
+}
+
+
 def detect_invoice_date(text):
 
-    patterns = [
+    """
+    Mendukung:
+    21/11/2026, 21-11-2026,
+    21 Nov 2026, 02 Des 2026, 5 Mei 2026,
+    02 Desember 2026, 10 Agustus 2026, dll.
 
-        r"\b(\d{1,2}[/-]\d{1,2}[/-]\d{4})\b",
+    Tanggal pertama yang ditemukan = Tanggal Invoice
+    (Tanggal Jatuh Tempo selalu berada di bawahnya).
+    """
 
-        r"\b("
-        r"\d{1,2}\s+"
-        r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)"
-        r"\s+\d{4}"
-        r")\b",
-    ]
+    month_names = "|".join(
+        sorted(MONTHS, key=len, reverse=True)
+    )
 
-    for pattern in patterns:
+    pattern = (
+        r"\b(\d{1,2})[/-](\d{1,2})[/-](\d{4})\b"
+        r"|"
+        r"\b(\d{1,2})\s+(" + month_names + r")\.?\s+(\d{4})\b"
+    )
 
-        matches = re.finditer(
-            pattern,
-            text,
-            flags=re.IGNORECASE
-        )
+    for match in re.finditer(
+        pattern,
+        text,
+        flags=re.IGNORECASE
+    ):
 
-        for match in matches:
+        try:
 
-            value = match.group(1)
+            if match.group(1):
 
-            for fmt in [
-                "%d/%m/%Y",
-                "%d-%m-%Y",
-                "%d %b %Y",
-            ]:
+                day = int(match.group(1))
+                month = int(match.group(2))
+                year = int(match.group(3))
 
-                try:
+            else:
 
-                    return datetime.strptime(
-                        value,
-                        fmt
-                    ).strftime("%d/%m/%Y")
+                day = int(match.group(4))
+                month = MONTHS[match.group(5).lower()]
+                year = int(match.group(6))
 
-                except:
+            return datetime(
+                year, month, day
+            ).strftime("%d/%m/%Y")
 
-                    pass
+        except (ValueError, KeyError):
+
+            continue
 
     return ""
 
@@ -309,7 +338,107 @@ def detect_invoice_date(text):
 # DETECT STORE
 # ============================================================
 
-def detect_store(text):
+def _store_from_customer_line(line):
+
+    # Buang teks kolom kanan yang ikut terbaca
+    line = re.split(
+        r"\s+(?:Syarat Pembayaran|Tanggal Jatuh Tempo|Tanggal|Nomor)\b",
+        line,
+        flags=re.IGNORECASE
+    )[0].strip()
+
+    # "Ibu Ulfah - Apotek Cempaka" -> "Apotek Cempaka"
+    if " - " in line:
+
+        line = line.split(" - ", 1)[1].strip()
+
+    return line.strip(" :-")
+
+
+def detect_store_from_filename(filename):
+
+    # "SI.2026.12.00055 - Apotek Cempaka.pdf" -> "Apotek Cempaka"
+    name = os.path.splitext(
+        os.path.basename(filename or "")
+    )[0]
+
+    if " - " in name:
+
+        return name.split(" - ", 1)[1].strip()
+
+    return ""
+
+
+def detect_store(text, filename=""):
+
+    lines = [
+        line.strip()
+        for line in text.splitlines()
+        if line.strip()
+    ]
+
+    # ========================================================
+    # Format invoice "Kepada :"
+    # Baris pelanggan = baris pertama setelah "Kepada"
+    # yang bukan header / tanggal / nomor invoice.
+    # ========================================================
+
+    for i, line in enumerate(lines):
+
+        match = re.search(
+            r"\bkepada\s*:?\s*(.*)",
+            line,
+            flags=re.IGNORECASE
+        )
+
+        if not match:
+            continue
+
+        candidates = [match.group(1)] + lines[i + 1:i + 6]
+
+        for cand in candidates:
+
+            cand = re.sub(
+                r"\b(?:Tanggal|Nomor|Kepada)\b\s*:?",
+                "",
+                cand,
+                flags=re.IGNORECASE
+            ).strip()
+
+            # Hapus tanggal & nomor invoice di baris yang sama
+            cand = re.sub(
+                r"\b\d{1,2}\s+[A-Za-z]{3,9}\.?\s+\d{4}\b",
+                "",
+                cand
+            )
+            cand = re.sub(
+                r"\bSI\.\d{4}\.\d{2}\.\d+\b",
+                "",
+                cand
+            ).strip()
+
+            if len(cand) < 2:
+                continue
+
+            if re.search(
+                r"syarat pembayaran|jatuh tempo",
+                cand,
+                flags=re.IGNORECASE
+            ) and " - " not in cand:
+                continue
+
+            store = _store_from_customer_line(cand)
+
+            if len(store) > 1:
+                return store
+
+        break
+
+    # Cadangan: nama file
+    from_file = detect_store_from_filename(filename)
+
+    if from_file:
+        return from_file
 
     patterns = [
 
@@ -344,6 +473,7 @@ def detect_store(text):
     # Fallback
     blacklist = [
         "invoice",
+        "kepada",
         "tanggal",
         "date",
         "total",
@@ -890,7 +1020,8 @@ def process_zip(
 
                             "Nama Store":
                                 detect_store(
-                                    combined_text
+                                    combined_text,
+                                    pdf_name
                                 ),
 
                             "Brand":
